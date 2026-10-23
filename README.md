@@ -52,6 +52,38 @@ Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-day
 
 `run.sh` finds conda in the usual install locations. If yours is elsewhere, add `CONDA=/path/to/bin/conda` as a line above the entry in the crontab. Every run appends to `tracker.log` next to the script, including errors, so check it if a report doesn't show up in Slack. Cron runs in the server's time zone, and the report uses `TZ` from `.env` for its dates.
 
+### Or with a systemd user timer
+
+If cron isn't installed, a systemd user timer does the same job. Run `sudo loginctl enable-linger $USER` once so it fires while you're logged out, then create:
+
+`~/.config/systemd/user/onshape-tracker.service`
+```ini
+[Unit]
+Description=Post weekly Onshape training hours to Slack
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/projects/eds_onshape_tracker/run.sh
+```
+
+`~/.config/systemd/user/onshape-tracker.timer`
+```ini
+[Unit]
+Description=Weekly Onshape training report, Mondays at 2 am
+
+[Timer]
+OnCalendar=Mon *-*-* 02:00:00
+# If the machine was off at 2 am, run once at the next boot instead of skipping the week.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Then `systemctl --user daemon-reload && systemctl --user enable --now onshape-tracker.timer`. Check it with `systemctl --user list-timers`.
+
 ## API usage
 
 Onshape plans have an [annual API call allowance](https://onshape-public.github.io/docs/auth/limits/) (2,500 to 10,000 calls a year depending on the plan). API keys and private OAuth apps both count against it, so the tracker keeps calls down. Each run prints its call count to stderr.

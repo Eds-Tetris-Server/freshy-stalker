@@ -1,0 +1,8 @@
+name: onshape-tracker
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - requests
+  - python-dotenv
+  - pytest

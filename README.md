@@ -1,0 +1,73 @@
+# Onshape training tracker
+
+Estimates how long each trainee worked on each of their Onshape documents over the past week and posts a summary to Slack.
+
+It reads a parent folder (currently Highlander Robotics' *8033 / Individual Training Work*) where every subfolder belongs to one person. It then searches for documents modified during the window, keeps the ones sitting directly in a person's folder, and pulls their edit history.
+
+Everyone with edits in the window is reported. The "No activity" list only names current trainees: people whose folder was created or changed (e.g. a document added) within `--roster-days` (default 60). Folders from past seasons are counted in the footer but not named.
+
+## How time is estimated
+
+Onshape doesn't record time spent, only a timestamp per edit. For each document and user:
+
+- Edits are grouped into sessions; a pause longer than `--gap-minutes` (default 15) starts a new session.
+- Each session counts as its first-to-last-edit span plus `--pad-minutes` (default 5), which covers work around the edits and gives a single-edit session some time.
+- A person's total is the sum over the documents in their folder. Edits by someone else in a trainee's document (e.g. a mentor) count toward that trainee's total, and the report names the other editors.
+
+Time spent only viewing a document is invisible. Treat the numbers as a consistent estimate, not a timesheet.
+
+## Setup
+
+1. `conda env create -f environment.yml && conda activate onshape-tracker`
+2. Create an API key at [dev-portal.onshape.com](https://dev-portal.onshape.com) with read scope. The account that creates it must be able to see the training folders.
+3. Create a Slack app with an [incoming webhook](https://api.slack.com/messaging/webhooks) for the channel to post to.
+4. `cp .env.example .env` and fill in the keys, the root folder ID (the hex string in the folder's Onshape URL), any non-person subfolders to skip (`EXCLUDE_FOLDERS`), and the webhook URL.
+
+After changes to `environment.yml`: `conda env update -f environment.yml`.
+
+## Usage
+
+```sh
+python -m onshape_tracker --list-tree   # show the person folders and which documents changed this week
+python -m onshape_tracker --dry-run     # print the table and Slack payload without posting
+python -m onshape_tracker               # print the table and post to Slack
+```
+
+Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`. Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
+
+## Running on a server with cron
+
+1. Copy the project, including `.env`, which holds the API key and webhook:
+   `rsync -av --exclude __pycache__ --exclude .pytest_cache ./ server:eds_onshape_tracker/`
+   then `chmod 600 .env` on the server.
+2. On the server: `conda env create -f environment.yml`.
+3. Check it end to end without posting: `./run.sh --dry-run`, then read `tracker.log`.
+4. Add a crontab entry (`crontab -e`). For example, every Sunday at 6 pm:
+
+   ```
+   0 18 * * 0 /home/you/eds_onshape_tracker/run.sh
+   ```
+
+`run.sh` finds conda in the usual install locations. If yours is elsewhere, add `CONDA=/path/to/bin/conda` as a line above the entry in the crontab. Every run appends to `tracker.log` next to the script, including errors, so check it if a report doesn't show up in Slack. Cron runs in the server's time zone, and the report uses `TZ` from `.env` for its dates.
+
+## API usage
+
+Onshape plans have an [annual API call allowance](https://onshape-public.github.io/docs/auth/limits/) (2,500 to 10,000 calls a year depending on the plan). API keys and private OAuth apps both count against it, so the tracker keeps calls down. Each run prints its call count to stderr.
+
+- 1 call lists the person folders (`/api/globaltreenodes/folder/{id}`, 100 per page). This is the endpoint the Onshape web UI uses; it isn't in the public API docs, so it could change. The client falls back to the documented `/documents?parentId=` search, and `--list-tree` shows which one was used.
+- 1 or 2 calls search the folder owner's documents, newest first, stopping at the start of the window.
+- 1 call per 50 edits reads history for each changed document in a person folder.
+
+A typical week costs about 10 calls, so weekly runs use roughly 500 to 1,500 calls a year.
+
+What the search approach misses:
+
+- Documents owned by someone other than the folder's owner (e.g. a student's personal account). Training documents in a company folder are normally company-owned.
+- Documents in a subfolder inside a person's folder. Only documents directly in the person folder are counted.
+- Edits on branches. Only each document's main (default) workspace is read.
+
+## Tests
+
+```sh
+pytest
+```

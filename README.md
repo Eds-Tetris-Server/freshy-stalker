@@ -40,7 +40,9 @@ Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-day
 1. Copy the project, including `.env`, which holds the API key and webhook:
    `rsync -av --exclude __pycache__ --exclude .pytest_cache ./ server:eds_onshape_tracker/`
    then `chmod 600 .env` on the server.
-2. On the server: `conda env create -f environment.yml`.
+2. On the server: `conda env create -f environment.yml`. On a fresh Anaconda install this can fail with a
+   Terms of Service error for Anaconda's default channels; the project only needs conda-forge, so create it with
+   `conda create -n onshape-tracker --override-channels -c conda-forge python=3.12 requests python-dotenv pytest`.
 3. Check it end to end without posting: `./run.sh --dry-run`, then read `tracker.log`.
 4. Add a crontab entry (`crontab -e`). For example, every Sunday at 6 pm:
 

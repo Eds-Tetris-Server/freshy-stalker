@@ -44,10 +44,10 @@ Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-day
    Terms of Service error for Anaconda's default channels; the project only needs conda-forge, so create it with
    `conda create -n onshape-tracker --override-channels -c conda-forge python=3.12 requests python-dotenv pytest`.
 3. Check it end to end without posting: `./run.sh --dry-run`, then read `tracker.log`.
-4. Add a crontab entry (`crontab -e`). For example, every Sunday at 6 pm:
+4. Add a crontab entry (`crontab -e`). For example, every Sunday at 11:30 pm:
 
    ```
-   0 18 * * 0 /home/you/eds_onshape_tracker/run.sh
+   30 23 * * 0 /home/you/eds_onshape_tracker/run.sh
    ```
 
 `run.sh` finds conda in the usual install locations. If yours is elsewhere, add `CONDA=/path/to/bin/conda` as a line above the entry in the crontab. Every run appends to `tracker.log` next to the script, including errors, so check it if a report doesn't show up in Slack. Cron runs in the server's time zone, and the report uses `TZ` from `.env` for its dates.
@@ -71,11 +71,11 @@ ExecStart=%h/projects/eds_onshape_tracker/run.sh
 `~/.config/systemd/user/onshape-tracker.timer`
 ```ini
 [Unit]
-Description=Weekly Onshape training report, Mondays at 2 am
+Description=Weekly Onshape training report, Sundays at 11:30 pm
 
 [Timer]
-OnCalendar=Mon *-*-* 02:00:00
-# If the machine was off at 2 am, run once at the next boot instead of skipping the week.
+OnCalendar=Sun *-*-* 23:30:00
+# If the machine was off at 11:30 pm, run once at the next boot instead of skipping the week.
 Persistent=true
 
 [Install]

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from onshape_tracker.onshape import Document, OnshapeClient, OnshapeError, person_name
+from onshape_tracker.onshape import EARLIEST, Document, OnshapeClient, OnshapeError, person_name
 
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 BASE = "https://cad.example/api/v17"
@@ -10,12 +10,12 @@ TREE = "https://cad.example/api/globaltreenodes/folder/"
 PAGE = 50
 
 
-def history(count: int, step_minutes: int = 10, prefix: str = "mv") -> list[dict]:
+def history(count: int, step_minutes: int = 10, prefix: str = "mv", latest: datetime = NOW) -> list[dict]:
     """Synthetic history, newest first, like the real endpoint returns it."""
     return [
         {
             "microversionId": f"{prefix}{k}",
-            "date": (NOW - timedelta(minutes=k * step_minutes)).isoformat(),
+            "date": (latest - timedelta(minutes=k * step_minutes)).isoformat(),
             "userId": "u1",
             "username": "Marcus Fang",
             "description": "edit",
@@ -32,8 +32,8 @@ def doc_node(did: str, modified: datetime, parent: str = "f1") -> dict:
 class FakeClient(OnshapeClient):
     """Serves canned responses; history endpoints mimic Onshape's 50-entry pages."""
 
-    def __init__(self, routes: dict | None = None, histories: dict[str, list[dict]] | None = None):
-        super().__init__("https://cad.example", "key", "secret")
+    def __init__(self, routes: dict | None = None, histories: dict[str, list[dict]] | None = None, history_cache=None):
+        super().__init__("https://cad.example", "key", "secret", history_cache)
         self.routes = routes or {}
         self.histories = histories or {}
         self.requests: list[tuple[str, dict | None]] = []
@@ -54,7 +54,7 @@ class FakeClient(OnshapeClient):
 def test_history_pages_backward_until_window_start():
     client = FakeClient(histories={"d1": history(120)})
     since = NOW - timedelta(hours=12)  # entries k=0..72 are inside the window
-    entries = client.history("d1", "w1", since)
+    entries = client.history("d1", "w1", since).since(since)
     assert len(entries) == 73
     assert len({e.microversion_id for e in entries}) == 73
     assert entries == sorted(entries, key=lambda e: e.date)
@@ -64,9 +64,61 @@ def test_history_pages_backward_until_window_start():
 
 def test_history_stops_when_no_new_entries():
     client = FakeClient(histories={"d1": history(30)})  # whole document is younger than the window
-    entries = client.history("d1", "w1", NOW - timedelta(days=7))
-    assert len(entries) == 30
+    result = client.history("d1", "w1", NOW - timedelta(days=7))
+    assert len(result.entries) == 30
+    assert result.complete_from == EARLIEST
     assert len(client.requests) == 2  # second page only repeats the anchor entry
+
+
+def cart(modified: datetime = NOW) -> Document:
+    return Document("d1", "Cart", modified, "f1", "ws-d1")
+
+
+def test_rerun_only_reads_edits_made_since_the_last_run():
+    since = NOW - timedelta(hours=12)
+    first = FakeClient(histories={"d1": history(120)})
+    assert len(first.edits_since(cart(), since)) == 73
+    assert len(first.requests) == 2
+
+    new_edits = history(5, prefix="new", latest=NOW + timedelta(minutes=50))
+    rerun = FakeClient(histories={"d1": new_edits + history(120)}, history_cache=first.history_cache)
+    edits = rerun.edits_since(cart(NOW + timedelta(minutes=50)), since)
+    assert len(edits) == 78
+    assert edits[-1].microversion_id == "new0"
+    assert len(rerun.requests) == 1  # the first page already reaches cached edits
+
+
+def test_unchanged_document_costs_no_calls():
+    since = NOW - timedelta(hours=12)
+    first = FakeClient(histories={"d1": history(120)})
+    expected = first.edits_since(cart(), since)
+    rerun = FakeClient(histories={"d1": history(120)}, history_cache=first.history_cache)
+    assert rerun.edits_since(cart(), since + timedelta(hours=1)) == [e for e in expected if e.date >= since + timedelta(hours=1)]
+    assert rerun.requests == []
+
+
+def test_rerun_with_a_longer_window_reads_back_past_the_cache():
+    first = FakeClient(histories={"d1": history(120)})
+    first.edits_since(cart(), NOW - timedelta(hours=2))
+    assert len(first.requests) == 1  # one page covers 8 hours
+
+    new_edits = history(5, prefix="new", latest=NOW + timedelta(minutes=50))
+    rerun = FakeClient(histories={"d1": new_edits + history(120)}, history_cache=first.history_cache)
+    edits = rerun.edits_since(cart(NOW + timedelta(minutes=50)), NOW - timedelta(hours=12))
+    assert len(edits) == 78
+    assert [url for url, _ in rerun.requests] == [
+        f"{BASE}/documents/d/d1/w/ws-d1/documenthistory",
+        f"{BASE}/documents/d/d1/m/mv49/documenthistory",  # resumes from the oldest cached edit
+    ]
+
+
+def test_cache_from_another_workspace_is_ignored():
+    first = FakeClient(histories={"d1": history(5)})
+    first.edits_since(Document("d1", "Cart", NOW, "f1", "old-ws"), NOW - timedelta(days=7))
+    rerun = FakeClient(histories={"d1": history(5)}, history_cache=first.history_cache)
+    assert len(rerun.edits_since(cart(), NOW - timedelta(days=7))) == 5
+    assert len(rerun.requests) == 2
+    assert rerun.history_cache["d1"].workspace_id == "ws-d1"
 
 
 def test_edits_since_reads_default_workspace_without_extra_calls():

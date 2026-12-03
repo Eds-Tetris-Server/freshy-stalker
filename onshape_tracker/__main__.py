@@ -6,7 +6,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from . import slack
+from . import cache, slack
 from .activity import PersonActivity, hours, summarize
 from .config import load_config
 from .onshape import Document, OnshapeClient, OnshapeError, PersonFolder
@@ -29,6 +29,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="print the Slack message instead of posting it")
     parser.add_argument(
         "--list-tree", action="store_true", help="list the person folders and the documents changed in the window, then exit"
+    )
+    parser.add_argument(
+        "--refresh", action="store_true", help=f"ignore the saved history ({cache.CACHE_PATH.name}) and read it all from Onshape again"
     )
     return parser.parse_args(argv)
 
@@ -79,7 +82,8 @@ def main(argv: list[str] | None = None) -> None:
     if not (args.dry_run or args.list_tree or config.slack_webhook_url):
         raise SystemExit("Set SLACK_WEBHOOK_URL in .env, or use --dry-run to print the message instead")
 
-    client = OnshapeClient(config.base_url, config.access_key, config.secret_key)
+    history_cache = {} if args.refresh else cache.load()
+    client = OnshapeClient(config.base_url, config.access_key, config.secret_key, history_cache)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=args.days)
     try:
@@ -100,6 +104,9 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"Onshape API error: {err}")
     finally:
         print(f"Onshape API calls this run: {client.calls}", file=sys.stderr)
+        if not args.list_tree:
+            # Saved even after an error, so a retry doesn't fetch the same history again.
+            cache.save(client.history_cache, keep_after=min(start, end - cache.KEEP))
 
     report = summarize(
         edits,

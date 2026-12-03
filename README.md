@@ -33,12 +33,12 @@ python -m onshape_tracker --dry-run     # print the table and Slack payload with
 python -m onshape_tracker               # print the table and post to Slack
 ```
 
-Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`. Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
+Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`, and `--refresh` to ignore the history cache (see [API usage](#api-usage)). Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
 
 ## Running on a server with cron
 
 1. Copy the project, including `.env`, which holds the API key and webhook:
-   `rsync -av --exclude __pycache__ --exclude .pytest_cache ./ server:eds_onshape_tracker/`
+   `rsync -av --exclude __pycache__ --exclude .pytest_cache --exclude history-cache.json ./ server:eds_onshape_tracker/`
    then `chmod 600 .env` on the server.
 2. On the server: `conda env create -f environment.yml`. On a fresh Anaconda install this can fail with a
    Terms of Service error for Anaconda's default channels; the project only needs conda-forge, so create it with
@@ -93,6 +93,8 @@ Onshape plans have an [annual API call allowance](https://onshape-public.github.
 - 1 call per 50 edits reads history for each changed document in a person folder.
 
 A typical week costs about 10 calls, so weekly runs use roughly 500 to 1,500 calls a year.
+
+Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored, last 30 days kept). A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. Running it midweek and again on Sunday therefore costs little more than the Sunday run alone. The folder listing and search still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` ignores the cache and reads everything again.
 
 What the search approach misses:
 

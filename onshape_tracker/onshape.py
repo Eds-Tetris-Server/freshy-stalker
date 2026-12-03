@@ -5,8 +5,8 @@ Onshape plans have an annual API call allowance, so each method makes as few cal
 
 import re
 import time
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 import requests
 
@@ -18,6 +18,7 @@ SEARCH_PAGE_SIZE = 20  # the most /documents returns per page
 # /documents `filter` for each owner type: 0 = user ("by owner"), 1 = company ("by company").
 SEARCH_FILTER_BY_OWNER_TYPE = {0: 6, 1: 7}
 FOLDER_SUFFIX = re.compile(r"(?:['’]s)?\s*folder\s*$", re.IGNORECASE)
+EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
 
 
 class OnshapeError(RuntimeError):
@@ -73,6 +74,30 @@ class HistoryEntry:
             description=data.get("description", ""),
         )
 
+    def to_json(self) -> dict:
+        """The API's own format, so from_json reads it back."""
+        return {
+            "microversionId": self.microversion_id,
+            "date": self.date.isoformat(),
+            "userId": self.user_id,
+            "username": self.username,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
+class History:
+    """Edits read from one workspace. Every edit after `complete_from` is in `entries`."""
+
+    workspace_id: str
+    entries: dict[str, HistoryEntry]  # by microversion ID
+    complete_from: datetime = EARLIEST  # EARLIEST: back to the document's first edit
+    modified_at: datetime | None = None  # the document's modifiedAt when this was read
+
+    def since(self, since: datetime) -> list[HistoryEntry]:
+        """Edits at or after `since`, oldest first."""
+        return sorted((e for e in self.entries.values() if e.date >= since), key=lambda e: e.date)
+
 
 def parse_time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
@@ -96,13 +121,15 @@ def retry_delay(resp: requests.Response, attempt: int) -> float:
 
 
 class OnshapeClient:
-    def __init__(self, base_url: str, access_key: str, secret_key: str):
+    def __init__(self, base_url: str, access_key: str, secret_key: str, history_cache: dict[str, History] | None = None):
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
         self.session.auth = (access_key, secret_key)
         self.session.headers["Accept"] = ACCEPT
         self.calls = 0
         self.folder_listing: str | None = None  # which endpoint served folder contents
+        # History already read, by document ID. cache.py keeps it between runs.
+        self.history_cache = {} if history_cache is None else history_cache
 
     def url(self, path: str, versioned: bool = True) -> str:
         prefix = f"/api/{API_VERSION}" if versioned else "/api"
@@ -189,33 +216,51 @@ class OnshapeClient:
             documents.append(document)
         return documents
 
-    def history(self, document_id: str, workspace_id: str, since: datetime) -> list[HistoryEntry]:
-        """Edits in a workspace at or after `since`, oldest first.
+    def history(self, document_id: str, workspace_id: str, since: datetime, cached: History | None = None) -> History:
+        """Every edit in a workspace at or after `since`, plus what `cached` already holds.
 
         Each call returns at most 50 entries, newest first, and a query made from a
-        microversion starts at that microversion. So page backward from the oldest
-        entry seen until the history passes `since` or nothing new comes back.
+        microversion starts at that microversion. So page backward from the newest edit
+        until the history passes `since` or nothing new comes back. Reaching an edit that's
+        already cached skips ahead to the oldest cached one, since everything between is too.
         """
+        known = cached.entries if cached and cached.workspace_id == workspace_id else {}
         entries: dict[str, HistoryEntry] = {}
         url = self.url(f"/documents/d/{document_id}/w/{workspace_id}/documenthistory")
         while True:
-            new = [e for e in map(HistoryEntry.from_json, self.get_json(url)) if e.microversion_id not in entries]
-            if not new:
-                break
+            page = [HistoryEntry.from_json(e) for e in self.get_json(url)]
+            new = [e for e in page if e.microversion_id not in entries]
             entries.update((e.microversion_id, e) for e in new)
-            oldest = min(new, key=lambda e: e.date)
-            if oldest.date < since:
-                break
+            if any(e.microversion_id in known for e in page):
+                complete_from = min(cached.complete_from, *(e.date for e in page))
+                entries = {**known, **entries}
+                known = {}
+            elif new:
+                complete_from = min(e.date for e in new)
+            else:
+                complete_from = EARLIEST  # only the anchor came back: it's the document's first edit
+            if complete_from < since:
+                return History(workspace_id, entries, complete_from)
+            oldest = min(entries.values(), key=lambda e: e.date)
             url = self.url(f"/documents/d/{document_id}/m/{oldest.microversion_id}/documenthistory")
-        return sorted((e for e in entries.values() if e.date >= since), key=lambda e: e.date)
 
     def edits_since(self, document: Document, since: datetime) -> list[HistoryEntry]:
         """Edits in the document's default workspace at or after `since`, oldest first.
 
         Other branches are skipped, which saves a call per document; training documents
-        rarely use them.
+        rarely use them. A document that hasn't changed since its history was cached
+        costs no calls.
         """
         workspace_id = document.workspace_id
         if not workspace_id:
             workspace_id = self.get_json(self.url(f"/documents/{document.id}"))["defaultWorkspace"]["id"]
-        return self.history(document.id, workspace_id, since)
+        history = self.history_cache.get(document.id)
+        unchanged = (
+            history is not None
+            and document.modified_at is not None
+            and (history.workspace_id, history.modified_at) == (workspace_id, document.modified_at)
+        )
+        if not (unchanged and history.complete_from < since):
+            history = replace(self.history(document.id, workspace_id, since, history), modified_at=document.modified_at)
+            self.history_cache[document.id] = history
+        return history.since(since)

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from onshape_tracker.onshape import EARLIEST, Document, OnshapeClient, OnshapeError, person_name
+from onshape_tracker.onshape import EARLIEST, Document, OnshapeClient, OnshapeError, Reply, person_name
 
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 BASE = "https://cad.example/api/v17"
@@ -33,7 +33,7 @@ class FakeClient(OnshapeClient):
     """Serves canned responses; history endpoints mimic Onshape's 50-entry pages."""
 
     def __init__(self, routes: dict | None = None, histories: dict[str, list[dict]] | None = None, history_cache=None):
-        super().__init__("https://cad.example", "key", "secret", history_cache)
+        super().__init__("https://cad.example", None, history_cache)
         self.routes = routes or {}
         self.histories = histories or {}
         self.requests: list[tuple[str, dict | None]] = []
@@ -137,28 +137,16 @@ def test_edits_since_looks_up_missing_workspace():
     assert client.requests[1][0] == f"{BASE}/documents/d/d1/w/main/documenthistory"
 
 
-def test_search_stops_paging_once_past_the_window():
-    since = NOW - timedelta(days=7)
-    page2 = f"https://cad.example/api/documents?offset=20"
+def test_documents_in_walks_subfolders_and_skips_trash():
+    sub = {"jsonType": "folder", "resourceType": "folder", "id": "sub", "name": "Old work"}
+    trashed = {**doc_node("gone", NOW), "trash": True}
     client = FakeClient({
-        f"{BASE}/documents": {"items": [doc_node(f"a{i}", NOW - timedelta(hours=i)) for i in range(20)], "next": page2},
-        page2: {"items": [doc_node("b1", since + timedelta(hours=1)), doc_node("old", since - timedelta(hours=1))],
-                "next": "https://cad.example/api/documents?offset=40"},
+        TREE + "f1": {"items": [doc_node("a", NOW), sub, trashed], "next": None},
+        TREE + "sub": {"items": [doc_node("b", NOW - timedelta(days=30), parent="sub")], "next": None},
     })
-    docs = client.documents_modified_since(("company-id", 1), since)
-    assert [d.id for d in docs] == [f"a{i}" for i in range(20)] + ["b1"]
-    assert docs[0].parent_id == "f1" and docs[0].workspace_id == "ws-a0"
-    assert len(client.requests) == 2  # never asks for the page after the cutoff
-    assert client.requests[0][1] == {"filter": 7, "owner": "company-id", "ownerType": 1, "sortColumn": "modifiedAt",
-                                     "sortOrder": "desc", "limit": 20}
-
-
-def test_search_filter_depends_on_owner_type():
-    client = FakeClient({f"{BASE}/documents": {"items": [], "next": None}})
-    client.documents_modified_since(("user-id", 0), NOW)
-    assert client.requests[0][1]["filter"] == 6
-    with pytest.raises(OnshapeError, match="owner type 2"):
-        client.documents_modified_since(("x", 2), NOW)
+    docs = client.documents_in("f1")
+    assert [(d.id, d.parent_id, d.workspace_id) for d in docs] == [("a", "f1", "ws-a"), ("b", "sub", "ws-b")]
+    assert [url for url, _ in client.requests] == [TREE + "f1", TREE + "sub"]
 
 
 def test_person_folders_in_one_call():
@@ -208,3 +196,31 @@ def test_list_folder_does_not_fall_back_on_auth_errors():
 )
 def test_person_name(folder, expected):
     assert person_name(folder) == expected
+
+
+class ScriptedTransport:
+    label = "test"
+
+    def __init__(self, *replies: Reply):
+        self.replies = list(replies)
+        self.urls: list[str] = []
+
+    def get(self, url: str) -> Reply:
+        self.urls.append(url)
+        return self.replies.pop(0)
+
+
+def test_get_json_encodes_params_retries_429_and_counts_every_call(monkeypatch):
+    monkeypatch.setattr("onshape_tracker.onshape.time.sleep", lambda seconds: None)
+    transport = ScriptedTransport(Reply(429, "slow down", "1"), Reply(200, '{"items": []}'))
+    client = OnshapeClient("https://cad.example", transport)
+    assert client.get_json(f"{BASE}/documents", {"q": "a b", "limit": 20}) == {"items": []}
+    assert transport.urls == [f"{BASE}/documents?q=a+b&limit=20"] * 2
+    assert client.calls == 2
+
+
+def test_get_json_raises_on_http_errors():
+    client = OnshapeClient("https://cad.example", ScriptedTransport(Reply(403, "forbidden")))
+    with pytest.raises(OnshapeError, match="HTTP 403") as err:
+        client.get_json(f"{BASE}/documents")
+    assert err.value.status == 403

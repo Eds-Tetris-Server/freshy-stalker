@@ -2,7 +2,7 @@
 
 Estimates how long each trainee worked on each of their Onshape documents over the past week and posts a summary to Slack.
 
-It reads a parent folder (currently Highlander Robotics' *8033 / Individual Training Work*) where every subfolder belongs to one person. It then searches for documents modified during the window, keeps the ones sitting directly in a person's folder, and pulls their edit history.
+It reads a parent folder (currently Highlander Robotics' *8033 / Individual Training Work*) where every subfolder belongs to one person. It lists each person's folder, including subfolders, finds the documents modified during the window, and pulls their edit history.
 
 Everyone with edits in the window is reported. The "No activity" list only names current trainees: people whose folder was created or changed (e.g. a document added) within `--roster-days` (default 60). Folders from past seasons are counted in the footer but not named.
 
@@ -18,10 +18,11 @@ Time spent only viewing a document is invisible. Treat the numbers as a consiste
 
 ## Setup
 
-1. `conda env create -f environment.yml && conda activate onshape-tracker`
-2. Create an API key at [dev-portal.onshape.com](https://dev-portal.onshape.com) with read scope. The account that creates it must be able to see the training folders.
+1. `conda env create -f environment.yml && conda activate onshape-tracker`. Google Chrome must be installed (Playwright drives it for the web session).
+2. Create an API key at [dev-portal.onshape.com](https://dev-portal.onshape.com) with read scope. The account that creates it must be able to see the training folders. It's only used with `ONSHAPE_AUTH=key` or `--auth key`.
 3. Create a Slack app with an [incoming webhook](https://api.slack.com/messaging/webhooks) for the channel to post to.
 4. `cp .env.example .env` and fill in the keys, the root folder ID (the hex string in the folder's Onshape URL), any non-person subfolders to skip (`EXCLUDE_FOLDERS`), and the webhook URL.
+5. Put the Onshape email and password of an account that can see the training folders in `.env` (`ONSHAPE_EMAIL`, `ONSHAPE_PASSWORD`). The tracker signs in by itself in headless Chrome whenever its saved session is missing or expired, and keeps the session in `onshape-session.json` (git-ignored, mode 600; it signs in as you, so treat it like a password). This needs an email-and-password Onshape login without 2-step verification. Otherwise leave them empty and run `python -m onshape_tracker --login`, which opens Chrome for you to sign in by hand. On a server without a screen, log in on your own computer and copy the file over (`scp -p`).
 
 After changes to `environment.yml`: `conda env update -f environment.yml`.
 
@@ -33,12 +34,13 @@ python -m onshape_tracker --dry-run     # print the table and Slack payload with
 python -m onshape_tracker               # print the table and post to Slack
 ```
 
-Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`, and `--refresh` to re-read the week's history instead of using the cache (see [API usage](#api-usage)). Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
+Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`, `--refresh` to re-read the week's history instead of using the cache, and `--auth key` or `--auth session` to override `ONSHAPE_AUTH` (see [API usage](#api-usage)). Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
 
 ## Running on a server with cron
 
 1. Copy the project, including `.env`, which holds the API key and webhook:
    `rsync -av --exclude __pycache__ --exclude .pytest_cache --exclude history-cache.json ./ server:eds_onshape_tracker/`
+   (this includes `onshape-session.json` if you've run `--login` locally)
    then `chmod 600 .env` on the server.
 2. On the server: `conda env create -f environment.yml`. On a fresh Anaconda install this can fail with a
    Terms of Service error for Anaconda's default channels; the project only needs conda-forge, so create it with
@@ -86,21 +88,26 @@ Then `systemctl --user daemon-reload && systemctl --user enable --now onshape-tr
 
 ## API usage
 
-Onshape plans have an [annual API call allowance](https://onshape-public.github.io/docs/auth/limits/) (2,500 to 10,000 calls a year depending on the plan). API keys and private OAuth apps both count against it, so the tracker keeps calls down. Each run prints its call count to stderr.
+Onshape plans have an [annual API call allowance](https://onshape-public.github.io/docs/auth/limits/) (2,500 to 10,000 calls a year depending on the plan). API keys and private OAuth apps both count against it. Each run prints its request count to stderr and says whether it went through the web session or the API key.
 
-- 1 call lists the person folders (`/api/globaltreenodes/folder/{id}`, 100 per page). This is the endpoint the Onshape web UI uses; it isn't in the public API docs, so it could change. The client falls back to the documented `/documents?parentId=` search, and `--list-tree` shows which one was used.
-- 1 or 2 calls search the folder owner's documents, newest first, stopping at the start of the window.
-- 1 call per 50 edits reads history for each changed document in a person folder.
+With `ONSHAPE_AUTH=session` the tracker sends its requests from a headless Chrome signed in as you, the same way the Onshape web app does, so they don't use the allowance. This isn't one of Onshape's supported ways to script access (API keys and OAuth apps are), so it could stop working or conflict with Onshape's terms. If the session has expired, the run signs in again with `ONSHAPE_EMAIL` and `ONSHAPE_PASSWORD`. If that's not possible (no credentials, a wrong password, or Onshape asks for a verification code or captcha), it saves a screenshot to `sign-in-failure.png`, posts a short notice to the Slack channel in place of the report (saying how to sign in again) and stops; it never falls back to the API key, so an expired session can't quietly spend the allowance. To get that week's report anyway, run it once with `--auth key`. Each run saves any cookies Onshape refreshed.
 
-A typical week costs about 10 calls, so weekly runs use roughly 500 to 1,500 calls a year.
+A run makes these requests:
 
-Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored). Nothing is ever removed from it, so it becomes an archive of every edit the tracker has seen, roughly 200 bytes per edit. A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. Running it midweek and again on Sunday therefore costs little more than the Sunday run alone. The folder listing and search still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` reads the window's history from Onshape again but keeps older saved history. If the file ever can't be read, it is renamed to `history-cache.json.unreadable-<time>` rather than overwritten. Back the file up if the archive matters to you.
+- 1 lists the person folders (`/api/globaltreenodes/folder/{id}`, 100 per page). This is the endpoint the Onshape web UI uses; it isn't in the public API docs, so it could change. The client falls back to the documented `/documents?parentId=` search, and `--list-tree` shows which one was used.
+- 1 per person folder and subfolder lists its documents (about 60).
+- 1 per 50 edits reads history for each document changed in the window.
 
-What the search approach misses:
+A busy week is around 130 requests. That's free through the session. With `--auth key` it costs that many calls, so weekly key runs alone would use about 7,000 calls a year.
 
-- Documents owned by someone other than the folder's owner (e.g. a student's personal account). Training documents in a company folder are normally company-owned.
-- Documents in a subfolder inside a person's folder. Only documents directly in the person folder are counted.
+Listing every folder replaced an earlier shortcut that searched the company's documents by modification date. That search turned out to return only documents the signed-in user had created or opened, so it missed most trainees' work.
+
+Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored). Nothing is ever removed from it, so it becomes an archive of every edit the tracker has seen, roughly 200 bytes per edit. A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. The folder listings still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` reads the window's history from Onshape again but keeps older saved history. If the file ever can't be read, it is renamed to `history-cache.json.unreadable-<time>` rather than overwritten. Back the file up if the archive matters to you.
+
+What the tracker misses:
+
 - Edits on branches. Only each document's main (default) workspace is read.
+- Documents a trainee keeps outside their folder.
 
 ## Tests
 

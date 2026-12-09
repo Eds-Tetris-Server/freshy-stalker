@@ -1,12 +1,17 @@
-"""Minimal read-only Onshape REST client: folders, document search and document history.
+"""Minimal read-only Onshape REST client: folder contents and document history.
 
-Onshape plans have an annual API call allowance, so each method makes as few calls as it can.
+Onshape plans have an annual API call allowance for API-key calls, so each method makes as few
+calls as it can. Requests go through a transport: KeyTransport here, or browser.BrowserTransport,
+which sends them from a logged-in browser page instead.
 """
 
+import json
 import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import Protocol
+from urllib.parse import urlencode
 
 import requests
 
@@ -15,10 +20,12 @@ ACCEPT = "application/json;charset=UTF-8; qs=0.09"
 MAX_RETRIES = 5
 FOLDER_PAGE_SIZE = 100
 SEARCH_PAGE_SIZE = 20  # the most /documents returns per page
-# /documents `filter` for each owner type: 0 = user ("by owner"), 1 = company ("by company").
-SEARCH_FILTER_BY_OWNER_TYPE = {0: 6, 1: 7}
 FOLDER_SUFFIX = re.compile(r"(?:['’]s)?\s*folder\s*$", re.IGNORECASE)
 EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
+
+
+class SessionUnavailable(RuntimeError):
+    """The saved web session (browser.py) is missing or signed out."""
 
 
 class OnshapeError(RuntimeError):
@@ -113,19 +120,45 @@ def is_folder(node: dict) -> bool:
     return node.get("jsonType") == "folder" or node.get("resourceType") == "folder"
 
 
-def retry_delay(resp: requests.Response, attempt: int) -> float:
+def retry_delay(retry_after: str | None, attempt: int) -> float:
     try:
-        return float(resp.headers["Retry-After"])
-    except (KeyError, ValueError):
+        return float(retry_after)
+    except (TypeError, ValueError):
         return 2**attempt
 
 
-class OnshapeClient:
-    def __init__(self, base_url: str, access_key: str, secret_key: str, history_cache: dict[str, History] | None = None):
-        self.base_url = base_url.rstrip("/")
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    text: str
+    retry_after: str | None = None
+
+
+class Transport(Protocol):
+    label: str  # how the run's request count is described
+
+    def get(self, url: str) -> Reply: ...
+
+
+class KeyTransport:
+    """Onshape's supported access for scripts: the API key pair over HTTP Basic. Counts against the allowance."""
+
+    label = "API key"
+
+    def __init__(self, access_key: str, secret_key: str):
         self.session = requests.Session()
         self.session.auth = (access_key, secret_key)
         self.session.headers["Accept"] = ACCEPT
+
+    def get(self, url: str) -> Reply:
+        resp = self.session.get(url, timeout=30)
+        return Reply(resp.status_code, resp.text, resp.headers.get("Retry-After"))
+
+
+class OnshapeClient:
+    def __init__(self, base_url: str, transport: Transport | None, history_cache: dict[str, History] | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.transport = transport
         self.calls = 0
         self.folder_listing: str | None = None  # which endpoint served folder contents
         # History already read, by document ID. cache.py keeps it between runs.
@@ -136,15 +169,17 @@ class OnshapeClient:
         return f"{self.base_url}{prefix}{path}"
 
     def get_json(self, url: str, params: dict | None = None):
+        if params:
+            url = f"{url}?{urlencode(params)}"
         for attempt in range(MAX_RETRIES):
             self.calls += 1
-            resp = self.session.get(url, params=params, timeout=30)
-            if resp.status_code == 429 and attempt < MAX_RETRIES - 1:
-                time.sleep(retry_delay(resp, attempt))
+            reply = self.transport.get(url)
+            if reply.status == 429 and attempt < MAX_RETRIES - 1:
+                time.sleep(retry_delay(reply.retry_after, attempt))
                 continue
-            if not resp.ok:
-                raise OnshapeError(f"GET {resp.url} failed with HTTP {resp.status_code}: {resp.text[:300]}", resp.status_code)
-            return resp.json()
+            if not 200 <= reply.status < 300:
+                raise OnshapeError(f"GET {url} failed with HTTP {reply.status}: {reply.text[:300]}", reply.status)
+            return json.loads(reply.text)
 
     def get_paged(self, url: str, params: dict | None = None):
         """Yield items from a list endpoint, following its `next` links only as far as the caller reads."""
@@ -191,29 +226,18 @@ class OnshapeClient:
             if is_folder(node) and node["name"].strip().lower() not in exclude
         ]
 
-    def documents_modified_since(self, owner: tuple[str, int], since: datetime) -> list[Document]:
-        """Documents belonging to `owner` that changed at or after `since`, newest first.
+    def documents_in(self, folder_id: str) -> list[Document]:
+        """Every document in a folder or its subfolders, whoever owns it. One request per folder.
 
-        Searching by modification time finds the week's work in a call or two, instead of
-        listing every person's folder.
+        Onshape's document search can't replace this: filtered by company, it only returns
+        documents the signed-in user created or opened, which misses most trainees' work.
         """
-        owner_id, owner_type = owner
-        if owner_type not in SEARCH_FILTER_BY_OWNER_TYPE:
-            raise OnshapeError(f"Can't search documents owned by owner type {owner_type}")
-        params = {
-            "filter": SEARCH_FILTER_BY_OWNER_TYPE[owner_type],
-            "owner": owner_id,
-            "ownerType": owner_type,
-            "sortColumn": "modifiedAt",
-            "sortOrder": "desc",
-            "limit": SEARCH_PAGE_SIZE,
-        }
         documents = []
-        for node in self.get_paged(self.url("/documents"), params):
-            document = Document.from_node(node)
-            if document.modified_at and document.modified_at < since:
-                break
-            documents.append(document)
+        for node in self.list_folder(folder_id):
+            if is_folder(node):
+                documents += self.documents_in(node["id"])
+            elif not node.get("trash"):
+                documents.append(Document.from_node(node))
         return documents
 
     def history(self, document_id: str, workspace_id: str, since: datetime, cached: History | None = None) -> History:

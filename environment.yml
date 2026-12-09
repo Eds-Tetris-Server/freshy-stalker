@@ -6,3 +6,4 @@ dependencies:
   - requests
   - python-dotenv
   - pytest
+  - playwright-python  # drives Chrome for the web-session mode (browser.py)

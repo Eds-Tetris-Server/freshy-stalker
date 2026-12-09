@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 tracker.log
 history-cache.json*
+onshape-session.json*
+sign-in-failure.png

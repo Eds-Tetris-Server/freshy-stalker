@@ -55,6 +55,21 @@ def section(text: str) -> dict:
     return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
 
 
+def signed_out_message(reason: str, host: str) -> dict:
+    """Posted instead of the report when the tracker's Onshape sign-in has lapsed."""
+    text = "Onshape training report skipped: the tracker is signed out of Onshape"
+    return {
+        "text": text,
+        "blocks": [
+            section(
+                f":warning: *{text}* ({escape(reason)}).\n"
+                f"Sign in again with `python -m onshape_tracker --login` on {escape(host)}, or log in on another computer "
+                "and copy `onshape-session.json` there. Running it once with `--auth key` sends this week's report using API calls."
+            )
+        ],
+    }
+
+
 def build_messages(
     people: list[PersonActivity],
     start: datetime,

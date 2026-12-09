@@ -2,14 +2,15 @@
 
 import argparse
 import json
+import socket
 import sys
-from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 
 from . import cache, slack
 from .activity import PersonActivity, hours, summarize
-from .config import load_config
-from .onshape import Document, OnshapeClient, OnshapeError, PersonFolder
+from .config import Config, load_config
+from .onshape import Document, KeyTransport, OnshapeClient, OnshapeError, PersonFolder, SessionUnavailable, Transport
 
 NAME_WIDTH = 22
 
@@ -35,6 +36,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help=f"read the window's history from Onshape again instead of from {cache.CACHE_PATH.name} (older saved history is kept)",
     )
+    parser.add_argument("--login", action="store_true", help="sign in to Onshape in a browser window and save the session, then exit")
+    parser.add_argument("--auth", choices=["session", "key"], help="how to reach Onshape (default: ONSHAPE_AUTH, else key)")
     return parser.parse_args(argv)
 
 
@@ -42,15 +45,10 @@ def day(t: datetime | None) -> str:
     return f"{t.astimezone():%Y-%m-%d}" if t else "?"
 
 
-def print_tree(
-    people: list[PersonFolder], docs_by_folder: dict[str, list[Document]], changed: int, listing: str | None, days: float
-) -> None:
-    in_folders = sum(len(docs_by_folder.get(p.folder_id, [])) for p in people)
+def print_tree(people: list[PersonFolder], docs_by_folder: dict[str, list[Document]], listing: str | None, days: float) -> None:
+    changed = sum(len(docs) for docs in docs_by_folder.values())
     print(f"Folder contents listed via: {listing}")
-    print(
-        f"{len(people)} person folders. {changed} documents changed in the last {days:g} days; "
-        f"{in_folders} of them are directly inside a person folder.\n"
-    )
+    print(f"{len(people)} person folders. {changed} of their documents changed in the last {days:g} days.\n")
     print(f"{'Person':<{NAME_WIDTH}}{'Created':<12}{'Changed':<12}Documents changed in the window")
     for person in people:
         docs = ", ".join(slack.truncate(d.name, 40) for d in docs_by_folder.get(person.folder_id, []))
@@ -75,9 +73,55 @@ def print_table(report: list[PersonActivity], start: datetime, end: datetime) ->
     print()
 
 
+def open_transport(config: Config, auth: str, stack: ExitStack) -> Transport:
+    """The browser session or the API key, as asked.
+
+    A session run never falls back to the key: listing every folder costs about 130 key calls,
+    so an expired session raises SessionUnavailable instead of quietly spending the allowance.
+    """
+    if auth == "session":
+        from . import browser  # Playwright is only needed for session runs
+
+        credentials = (config.email, config.password) if config.email and config.password else None
+        return stack.enter_context(browser.BrowserTransport(config.base_url, credentials))
+    if not (config.access_key and config.secret_key):
+        raise SystemExit("Set ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY in .env, or use the web session (--login)")
+    return KeyTransport(config.access_key, config.secret_key)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     config = load_config()
+    if args.login:
+        from . import browser
+
+        browser.login(config.base_url)
+        return
+    with ExitStack() as stack:
+        try:
+            transport = open_transport(config, args.auth or config.auth, stack)
+        except SessionUnavailable as err:
+            report_signed_out(args, config, err)
+            raise SystemExit(f"Can't reach Onshape: {err}. Run `python -m onshape_tracker --login` to sign in again.")
+        run(args, config, transport)
+
+
+def report_signed_out(args: argparse.Namespace, config: Config, err: SessionUnavailable) -> None:
+    """Tell the channel this week's report didn't happen, so a lapsed sign-in doesn't go unnoticed."""
+    if args.list_tree:
+        return
+    message = slack.signed_out_message(str(err), socket.gethostname())
+    if args.dry_run:
+        print(json.dumps(message, indent=2, ensure_ascii=False))
+    elif config.slack_webhook_url:
+        try:
+            slack.post(config.slack_webhook_url, [message])
+            print("Posted a signed-out notice to Slack.", file=sys.stderr)
+        except (RuntimeError, OSError) as post_err:  # requests' errors are OSErrors
+            print(f"Couldn't post the signed-out notice to Slack: {post_err}", file=sys.stderr)
+
+
+def run(args: argparse.Namespace, config: Config, transport: Transport) -> None:
     folder_id = args.folder_id or config.root_folder_id
     if not folder_id:
         raise SystemExit("Set ONSHAPE_ROOT_FOLDER_ID in .env or pass --folder-id")
@@ -85,27 +129,26 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("Set SLACK_WEBHOOK_URL in .env, or use --dry-run to print the message instead")
 
     archive = cache.load()
-    client = OnshapeClient(config.base_url, config.access_key, config.secret_key, {} if args.refresh else archive)
+    client = OnshapeClient(config.base_url, transport, {} if args.refresh else archive)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=args.days)
     try:
         people = client.person_folders(folder_id, config.exclude_folders)
         if not people:
             raise SystemExit(f"No person folders found in folder {folder_id}")
-        # Find the week's changed documents with a search instead of listing every person's
-        # folder, and keep the ones that sit directly in a person folder.
-        changed = [doc for owner in {p.owner for p in people if p.owner} for doc in client.documents_modified_since(owner, start)]
-        docs_by_folder: dict[str, list[Document]] = defaultdict(list)
-        for doc in changed:
-            docs_by_folder[doc.parent_id].append(doc)
+        # One request per folder: free through the web session, but about 60 API-key calls a run.
+        docs_by_folder = {
+            p.folder_id: [doc for doc in client.documents_in(p.folder_id) if doc.modified_at and doc.modified_at >= start]
+            for p in people
+        }
         if args.list_tree:
-            print_tree(people, docs_by_folder, len(changed), client.folder_listing, args.days)
+            print_tree(people, docs_by_folder, client.folder_listing, args.days)
             return
         edits = [(p, [(doc, client.edits_since(doc, start)) for doc in docs_by_folder.get(p.folder_id, [])]) for p in people]
     except OnshapeError as err:
         raise SystemExit(f"Onshape API error: {err}")
     finally:
-        print(f"Onshape API calls this run: {client.calls}", file=sys.stderr)
+        print(f"Onshape API calls this run: {client.calls} ({transport.label})", file=sys.stderr)
         if not args.list_tree:
             # Saved even after an error, so a retry doesn't fetch the same history again.
             cache.save(cache.merge(archive, client.history_cache))

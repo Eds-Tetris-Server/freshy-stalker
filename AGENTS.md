@@ -20,11 +20,11 @@ environment.yml conda env "onshape-tracker" (conda-forge only)
 ## Flow of one run (`python -m onshape_tracker`)
 
 1. `load_config()` reads `.env` (keys, root folder ID, `EXCLUDE_FOLDERS`, Slack webhook, `TZ`).
-2. `cache.load()` reads `history-cache.json` unless `--refresh` is passed.
+2. `cache.load()` reads `history-cache.json`. With `--refresh` the client starts with an empty cache, but the archive is still loaded so it can be merged back in step 6.
 3. `client.person_folders(root)` lists the root folder (*8033 / Individual Training Work*). Each subfolder is one person; the name comes from the folder name minus any "'s folder" suffix (`person_name`).
 4. For each distinct folder owner, `documents_modified_since(owner, start)` searches `/documents` sorted by `modifiedAt` descending and stops at the window start. Results are grouped by `parent_id`, so only documents sitting **directly** in a person folder count.
 5. `edits_since(doc, start)` reads each changed document's history (default workspace only).
-6. `cache.save()` runs in a `finally`, so history fetched before an error is kept.
+6. `cache.save(cache.merge(archive, client.history_cache))` runs in a `finally`, so history fetched before an error is kept.
 7. `activity.summarize()` turns edits into time. The CLI prints a table, then posts to Slack (or prints the JSON payload with `--dry-run`). `--list-tree` stops after step 4 and prints folders and changed documents.
 
 The API call count is printed to stderr every run.
@@ -50,7 +50,7 @@ History is append-only, so cached edits never go stale. A `History` holds a work
 
 `edits_since` makes no calls if the cached workspace and `modified_at` match the document and `complete_from < since`. Otherwise `history()` pages back from the newest edit. When a page contains any cached microversion, it merges with the cache (history is linear, so everything older down to `complete_from` is already there) and continues backward only if coverage still doesn't reach `since`. A cache entry for a different workspace is ignored.
 
-`cache.save` keeps edits from the last 30 days or the report window, whichever is longer. It raises `complete_from` to that cutoff, drops documents left with no edits, and writes atomically through a `.tmp` file. An unreadable or wrong-version file loads as empty. Bump `cache.VERSION` if the format changes.
+The cache is a permanent archive: `cache.save` never drops edits or documents, and writes atomically through a `.tmp` file. Never write code that can shrink it. `cache.merge` keeps archived edits that a `--refresh` run didn't read again (a cache entry for a different workspace is replaced). An unreadable file is renamed to `history-cache.json.unreadable-<time>` and never overwritten. A wrong-version file loads as empty and *would* be overwritten, so a format change must bump `cache.VERSION` and migrate the old format in `load`.
 
 ## Known limitations (by design, to save calls)
 
@@ -71,7 +71,7 @@ History is append-only, so cached edits never go stale. A `History` holds a work
 - `.env` holds the Onshape API key pair and the Slack webhook. It is git-ignored and mode 600. Never commit it, print it, or copy its values into other files. `.env.example` lists the variables.
 - A run without `--dry-run` posts to a Slack channel the team sees. Use `--dry-run` or `--list-tree` while developing, and get the owner's OK before a real post.
 - Every live run spends Onshape API calls from the annual budget, so don't run it in loops. Unit tests are free.
-- Git-ignored runtime files: `.env`, `history-cache.json*`, `tracker.log`.
+- Git-ignored runtime files: `.env`, `history-cache.json*` (the edit archive: don't delete it), `tracker.log`.
 
 ## Deployment
 

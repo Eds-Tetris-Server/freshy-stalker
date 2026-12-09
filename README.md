@@ -33,7 +33,7 @@ python -m onshape_tracker --dry-run     # print the table and Slack payload with
 python -m onshape_tracker               # print the table and post to Slack
 ```
 
-Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`, and `--refresh` to ignore the history cache (see [API usage](#api-usage)). Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
+Other options: `--days 14`, `--gap-minutes 20`, `--pad-minutes 0`, `--roster-days 90`, `--folder-id <id>`, and `--refresh` to re-read the week's history instead of using the cache (see [API usage](#api-usage)). Each person's name comes from their folder name with any "'s folder" suffix removed, so rename a folder to change how someone appears.
 
 ## Running on a server with cron
 
@@ -94,7 +94,7 @@ Onshape plans have an [annual API call allowance](https://onshape-public.github.
 
 A typical week costs about 10 calls, so weekly runs use roughly 500 to 1,500 calls a year.
 
-Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored, last 30 days kept). A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. Running it midweek and again on Sunday therefore costs little more than the Sunday run alone. The folder listing and search still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` ignores the cache and reads everything again.
+Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored). Nothing is ever removed from it, so it becomes an archive of every edit the tracker has seen, roughly 200 bytes per edit. A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. Running it midweek and again on Sunday therefore costs little more than the Sunday run alone. The folder listing and search still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` reads the window's history from Onshape again but keeps older saved history. If the file ever can't be read, it is renamed to `history-cache.json.unreadable-<time>` rather than overwritten. Back the file up if the archive matters to you.
 
 What the search approach misses:
 

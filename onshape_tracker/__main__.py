@@ -31,7 +31,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--list-tree", action="store_true", help="list the person folders and the documents changed in the window, then exit"
     )
     parser.add_argument(
-        "--refresh", action="store_true", help=f"ignore the saved history ({cache.CACHE_PATH.name}) and read it all from Onshape again"
+        "--refresh",
+        action="store_true",
+        help=f"read the window's history from Onshape again instead of from {cache.CACHE_PATH.name} (older saved history is kept)",
     )
     return parser.parse_args(argv)
 
@@ -82,8 +84,8 @@ def main(argv: list[str] | None = None) -> None:
     if not (args.dry_run or args.list_tree or config.slack_webhook_url):
         raise SystemExit("Set SLACK_WEBHOOK_URL in .env, or use --dry-run to print the message instead")
 
-    history_cache = {} if args.refresh else cache.load()
-    client = OnshapeClient(config.base_url, config.access_key, config.secret_key, history_cache)
+    archive = cache.load()
+    client = OnshapeClient(config.base_url, config.access_key, config.secret_key, {} if args.refresh else archive)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=args.days)
     try:
@@ -106,7 +108,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Onshape API calls this run: {client.calls}", file=sys.stderr)
         if not args.list_tree:
             # Saved even after an error, so a retry doesn't fetch the same history again.
-            cache.save(client.history_cache, keep_after=min(start, end - cache.KEEP))
+            cache.save(cache.merge(archive, client.history_cache))
 
     report = summarize(
         edits,

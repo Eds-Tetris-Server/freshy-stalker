@@ -100,7 +100,7 @@ A run makes these requests:
 
 A busy week is around 130 requests. That's free through the session. With `--auth key` it costs that many calls, so weekly key runs alone would use about 7,000 calls a year.
 
-Listing every folder replaced an earlier shortcut that searched the company's documents by modification date. That search turned out to return only documents the signed-in user had created or opened, so it missed most trainees' work.
+Listing every folder replaced an earlier shortcut that searched the company's documents by modification date. That search (`filter=7`) turned out to return only documents the signed-in user had created or opened, so it missed most trainees' work. Without a filter the search returns every document you can see, other teams' included, which is why the company history works from folders too.
 
 Edit history never changes once written, so each run saves what it read to `history-cache.json` (git-ignored). Nothing is ever removed from it, so it becomes an archive of every edit the tracker has seen, roughly 200 bytes per edit. A rerun reads only the edits made since the previous run: a document nobody touched costs nothing, and one with fewer than 50 new edits costs 1 call. The folder listings still run every time, because they're how the tracker finds new folders and changed documents. Each machine keeps its own cache, so a run on your laptop doesn't save calls for the server. `--refresh` reads the window's history from Onshape again but keeps older saved history. If the file ever can't be read, it is renamed to `history-cache.json.unreadable-<time>` rather than overwritten. Back the file up if the archive matters to you.
 

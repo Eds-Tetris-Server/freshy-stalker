@@ -327,11 +327,14 @@ def leaderboard(store: Path, gap: timedelta, pad: timedelta, since: datetime | N
 
 
 def person_hours(store: Path, pattern: str, gap: timedelta, pad: timedelta, since: datetime | None, tz,
-                 everything: bool = False) -> None:
+                 everything: bool = False, exact: bool = False) -> None:
     records = load_all(store, everything)
     needle = pattern.lower().replace("’", "'")
-    names = {(user_id, name) for r in records for _, user_id, name in r["edits"].values()
-             if needle in name.lower().replace("’", "'")}
+    def matches(name):
+        name = same_person(name)
+        return name == same_person(pattern) if exact else needle in name
+
+    names = {(user_id, name) for r in records for _, user_id, name in r["edits"].values() if matches(name)}
     if not names:
         sys.exit(f"Nobody named like {pattern!r} has edited any of the {len(records)} saved documents.")
     ids = {user_id for user_id, _ in names}
@@ -380,6 +383,7 @@ def main() -> None:
     h = sub.add_parser("hours", help="one person's estimated time")
     h.add_argument("name", help="part of the person's Onshape name, case ignored")
     h.add_argument("--since", type=datetime.fromisoformat, help="only edits on or after this date (YYYY-MM-DD)")
+    h.add_argument("--exact", action="store_true", help="match the whole name (so \"Ben\" isn't also Ben F. or Bennett)")
     h.add_argument("--gap-minutes", type=float, default=15)
     h.add_argument("--pad-minutes", type=float, default=5)
     b = sub.add_parser("leaderboard", help="everyone ranked by estimated time")
@@ -404,7 +408,7 @@ def main() -> None:
         if args.command == "leaderboard":
             leaderboard(args.store, gap, pad, since, tz, args.min_hours, args.everything)
         else:
-            person_hours(args.store, args.name, gap, pad, since, tz, args.everything)
+            person_hours(args.store, args.name, gap, pad, since, tz, args.everything, args.exact)
 
 
 if __name__ == "__main__":

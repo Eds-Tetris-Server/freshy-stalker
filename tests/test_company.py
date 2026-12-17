@@ -230,3 +230,10 @@ def test_skipped_folders_are_left_out(monkeypatch):
     tree = Tree()
     documents = company.list_documents(tree, company.discover(tree, {}))
     assert {d["id"] for d in documents} == {"d3"}
+
+
+def test_hours_exact_name(tmp_path, capsys):
+    edits = {"a": [T0.isoformat(), "u1", "Ben"], "b": [T0.isoformat(), "u2", "Ben F."], "c": [T0.isoformat(), "u3", "Bennett"]}
+    store(tmp_path, {"id": "a", "name": "A", "modified_at": None, "errors": [], "edits": edits})
+    company.person_hours(tmp_path, "ben", timedelta(minutes=15), timedelta(minutes=5), None, timezone.utc, exact=True)
+    assert "Matched: Ben\n" in capsys.readouterr().out

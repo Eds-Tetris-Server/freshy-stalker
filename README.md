@@ -118,6 +118,7 @@ python -m onshape_tracker.company fetch            # save new and changed histor
 python -m onshape_tracker.company users            # everyone who has edited, with edit counts
 python -m onshape_tracker.company hours "Jones"    # time by month and by document
 python -m onshape_tracker.company hours "Jones" --since 2026-09-01
+python -m onshape_tracker.company hours "Ben" --exact  # only the account named exactly "Ben"
 python -m onshape_tracker.company leaderboard        # everyone ranked by time (--since, --min-hours)
 python -m onshape_tracker.company --all leaderboard  # also count other teams' documents saved earlier
 ```

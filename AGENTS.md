@@ -13,6 +13,7 @@ onshape_tracker/
   cache.py      saves edit history between runs (history-cache.json)
   activity.py   pure functions: edits -> sessions -> hours per person/document
   slack.py      builds Block Kit messages and posts them to the webhook
+  company.py    separate CLI: saves every company document's history (company-history/) and reports one person's time
 tests/          pytest; no network (FakeClient serves canned responses)
 run.sh          cron/systemd wrapper: finds conda, runs the CLI, appends to tracker.log
 environment.yml conda env "onshape-tracker" (conda-forge only)
@@ -53,6 +54,12 @@ History is append-only, so cached edits never go stale. A `History` holds a work
 
 The cache is a permanent archive: `cache.save` never drops edits or documents, and writes atomically through a `.tmp` file. Never write code that can shrink it. `cache.merge` keeps archived edits that a `--refresh` run didn't read again (a cache entry for a different workspace is replaced). An unreadable file is renamed to `history-cache.json.unreadable-<time>` and never overwritten. A wrong-version file loads as empty and *would* be overwritten, so a format change must bump `cache.VERSION` and migrate the old format in `load`.
 
+## Company-wide history (`company.py`)
+
+`python -m onshape_tracker.company fetch|users|hours NAME|leaderboard` is separate from the weekly report. It covers documents in top-level folders owned by a company in `COMPANY_IDS` (Highlander Robotics and John Dumper Inc) or listed in `EXTRA_FOLDERS` (two of Sattvik's folders and one of Curtis's), minus `SKIPPED_FOLDERS` (the '26 summer camp folder), at any depth, plus those companies' documents in no folder. Add a folder or company there when the owner asks. A fetch has two steps. **Discovery** (`discover`, first run or `fetch --discover`) finds which top-level folders exist and which company documents are in no folder. Onshape has no call that lists a company's folders, and the `/documents` search ignores its `owner` filter (it returns every document the signed-in user can see, about 90 pages, FRC 840's included) and only gives each document's immediate folder, so discovery follows folders up to the top through `folder_info`, cached in `folders.json` (unreadable folders as null; a 429 is never cached). The result is saved to `discovered.json`. **Listing** (`list_documents`, every fetch) lists each included top-level folder recursively, one request per folder, so moved and new documents are always seen, and checks each folderless document with one request. Every company-fetch request goes through `PacedTransport` (`REQUEST_PAUSE`, 0.3 s): Onshape rate-limits fast bursts for the whole account, and on Dec 16 2026, after about 22,000 requests in a few hours, it refused folder listings for 10+ minutes, which also stopped the owner opening folders in the browser. `get_json` prints a line while it waits out a 429. The result is `company-history/documents.json` (ID → name, folder path); `users`, `hours` and `leaderboard` only count documents listed there, so history saved under `docs/` for other documents (FRC 840's, from the first fetch) is kept but ignored unless `--all` is given. Never delete it.
+
+History is read from every workspace, main first. `read_workspace` pages back from a workspace's head; with `stop_at_known` it stops at the first microversion already saved, which is how branches stop where they join main and how updates read only new edits. A document is skipped when its saved `modified_at` matches, and read to the start again if its last read hit an error. One JSON file per document in `company-history/docs/`, written atomically. It always uses `BrowserTransport`, because a full fetch is thousands of requests. The leaderboard groups accounts by name (apostrophes normalized) and leaves out Onshape's "System" account.
+
 ## Known limitations
 
 - Only the default workspace is read; branch edits are missed.
@@ -74,7 +81,7 @@ The cache is a permanent archive: `cache.save` never drops edits or documents, a
 - `onshape-session.json` holds the owner's Onshape session cookies (from `--login` or an automatic sign-in) and signs in as them. It is git-ignored and written mode 600. Never print it, commit it, or copy it anywhere except the owner's own server.
 - A run without `--dry-run` posts to a Slack channel the team sees. Use `--dry-run` or `--list-tree` while developing, and get the owner's OK before a real post.
 - Every live run spends Onshape API calls from the annual budget, so don't run it in loops. Unit tests are free.
-- Git-ignored runtime files: `.env`, `onshape-session.json*`, `sign-in-failure.png`, `history-cache.json*` (the edit archive: don't delete it), `tracker.log`.
+- Git-ignored runtime files: `.env`, `onshape-session.json*`, `sign-in-failure.png`, `history-cache.json*` (the edit archive: don't delete it), `company-history/` (company-wide history: don't delete it either), `tracker.log`.
 
 ## Deployment
 

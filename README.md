@@ -109,6 +109,23 @@ What the tracker misses:
 - Edits on branches. Only each document's main (default) workspace is read.
 - Documents a trainee keeps outside their folder.
 
+## One student's time across every company document
+
+The weekly report only looks at the training folders. To estimate one person's time across every Highlander document, all time, branches included. That means Highlander Robotics' *8033* folder (its *'26 Summer Camp Student Work* folder is left out on purpose, see `SKIPPED_FOLDERS`), the folders owned by John Dumper Inc (*Alex Pivotavator*, *testing*), the extra folders listed in `EXTRA_FOLDERS` in `onshape_tracker/company.py` (*2023 Pivotavator Bot*, *WCP Cadathon Hero Heist*, *Highlander Robotics WCP CADathon: Whirlpool*), and both companies' documents in no folder:
+
+```sh
+python -m onshape_tracker.company fetch            # save new and changed history to company-history/
+python -m onshape_tracker.company users            # everyone who has edited, with edit counts
+python -m onshape_tracker.company hours "Jones"    # time by month and by document
+python -m onshape_tracker.company hours "Jones" --since 2026-09-01
+python -m onshape_tracker.company leaderboard        # everyone ranked by time (--since, --min-hours)
+python -m onshape_tracker.company --all leaderboard  # also count other teams' documents saved earlier
+```
+
+`fetch` always uses the web session, never the API key. Each fetch lists the included folders and all their subfolders (about 250 requests) and checks the few company documents that are in no folder. Then it reads history only for new and changed documents: a document whose last-modified time hasn't changed is skipped, and a changed one is read back only to the edits already saved. Which top-level folders exist is worked out once and saved in `company-history/discovered.json`; run `fetch --discover` when a new top-level folder or a document outside any folder should be picked up. It prints every top-level folder with its owner, so you can see what was left out. Requests are spaced 0.3 seconds apart on purpose: a burst of thousands makes Onshape rate-limit your whole account, including opening folders in the browser, for 10 minutes or more. The history is saved as one file per document in `company-history/docs/` (git-ignored), so `users` and `hours` work offline for any student.
+
+`hours` matches part of the Onshape name, case ignored, and uses the same session rules as the weekly report (15-minute gap, 5 minutes added per session). The leaderboard counts accounts with the same name as one person and leaves out Onshape's automatic "System" edits; differently named accounts of the same person (say "Kanoa Glass" and "Kanoa G") stay separate. `hours` gives two totals: one with time across documents open side by side counted once, and one summed per document, which is how the weekly report counts.
+
 ## Tests
 
 ```sh

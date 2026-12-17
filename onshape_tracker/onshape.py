@@ -7,6 +7,7 @@ which sends them from a logged-in browser page instead.
 
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -175,7 +176,10 @@ class OnshapeClient:
             self.calls += 1
             reply = self.transport.get(url)
             if reply.status == 429 and attempt < MAX_RETRIES - 1:
-                time.sleep(retry_delay(reply.retry_after, attempt))
+                delay = retry_delay(reply.retry_after, attempt)
+                # Onshape's rate limit can ask for a wait of 10+ minutes; say so, or the run looks hung
+                print(f"Onshape is rate-limiting requests; waiting {delay:.0f}s as it asks", file=sys.stderr, flush=True)
+                time.sleep(delay)
                 continue
             if not 200 <= reply.status < 300:
                 raise OnshapeError(f"GET {url} failed with HTTP {reply.status}: {reply.text[:300]}", reply.status)
